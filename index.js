@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const twilio = require('twilio');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -12,28 +13,80 @@ const recentAlerts = [];
 const MAX_ALERTS_IN_MEMORY = 100;
 
 // Known alert types (mirrors the toggles in Farm Tracker Pro's Alert Types panel)
-const ALERT_TYPES = [
-  'intruder_detected',
-  'fire_smoke_detected',
-  'possible_theft',
-  'animal_health_alert',
-  'gate_left_open',
-  'motion_detected',
-  'feed_level_low',
-  'water_system_issue',
-  'rodent_detected',
-  'drone_intruder_spotted',
-  'drone_fire_smoke_detected',
-  'drone_animal_alert',
-  'drone_motion_detected',
-  'drone_all_clear',
-];
+const ALERT_TYPES = {
+  intruder_detected: 'Intruder Detected',
+  fire_smoke_detected: 'Fire / Smoke Detected',
+  possible_theft: 'Possible Theft',
+  animal_health_alert: 'Animal Health Alert',
+  gate_left_open: 'Gate Left Open',
+  motion_detected: 'Motion Detected',
+  feed_level_low: 'Feed Level Low',
+  water_system_issue: 'Water System Issue',
+  rodent_detected: 'Rodent Detected',
+  drone_intruder_spotted: 'Drone: Intruder Spotted',
+  drone_fire_smoke_detected: 'Drone: Fire/Smoke Detected',
+  drone_animal_alert: 'Drone: Animal Alert',
+  drone_motion_detected: 'Drone: Motion Detected',
+  drone_all_clear: 'Drone: All Clear',
+};
+
+// --- Twilio WhatsApp setup ---
+const {
+  TWILIO_ACCOUNT_SID,
+  TWILIO_AUTH_TOKEN,
+  TWILIO_WHATSAPP_FROM, // e.g. 'whatsapp:+14155238886' (sandbox number)
+} = process.env;
+
+const twilioEnabled = Boolean(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN && TWILIO_WHATSAPP_FROM);
+const twilioClient = twilioEnabled ? twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN) : null;
+
+if (!twilioEnabled) {
+  console.warn('[WhatsApp] Twilio env vars not fully set — WhatsApp dispatch disabled.');
+}
+
+function normalizeWhatsAppNumber(raw) {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('whatsapp:')) return trimmed;
+  return `whatsapp:${trimmed}`;
+}
+
+async function sendWhatsAppAlert(alert, toNumber) {
+  if (!twilioEnabled) {
+    return { sent: false, reason: 'twilio_not_configured' };
+  }
+  const to = normalizeWhatsAppNumber(toNumber);
+  if (!to) {
+    return { sent: false, reason: 'no_destination_number' };
+  }
+
+  const label = ALERT_TYPES[alert.type] || alert.type;
+  const body =
+    `🚨 Farm Tracker Pro Alert\n\n` +
+    `${label}\n` +
+    (alert.message ? `${alert.message}\n` : '') +
+    `Source: ${alert.source}\n` +
+    `Time: ${alert.receivedAt}`;
+
+  try {
+    const msg = await twilioClient.messages.create({
+      from: TWILIO_WHATSAPP_FROM,
+      to,
+      body,
+    });
+    return { sent: true, sid: msg.sid };
+  } catch (err) {
+    console.error('[WhatsApp] Send failed:', err.message);
+    return { sent: false, reason: err.message };
+  }
+}
 
 // Health check — this is what the "Test" button in AI Vision Backend should hit
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     service: 'farmpro-alert-backend',
+    whatsappConfigured: twilioEnabled,
     time: new Date().toISOString(),
   });
 });
@@ -44,13 +97,13 @@ app.get('/', (req, res) => {
 });
 
 // Alert intake — YOLOv8 client and the Test Alert Simulator both POST here
-app.post('/alert', (req, res) => {
-  const { type, farmId, message, source } = req.body || {};
+app.post('/alert', async (req, res) => {
+  const { type, farmId, message, source, to } = req.body || {};
 
   if (!type) {
     return res.status(400).json({ error: 'Missing required field: type' });
   }
-  if (!ALERT_TYPES.includes(type)) {
+  if (!ALERT_TYPES[type]) {
     return res.status(400).json({ error: `Unknown alert type: ${type}` });
   }
 
@@ -67,12 +120,9 @@ app.post('/alert', (req, res) => {
 
   console.log('[ALERT RECEIVED]', alert);
 
-  // --- WhatsApp hook (not wired yet) ---
-  // Once Twilio is configured, call a dispatch function here, e.g.:
-  //   if (whatsappEnabledFor(farmId)) await sendWhatsAppAlert(alert);
-  // Keeping this as a no-op for now so alert intake works standalone.
+  const whatsapp = await sendWhatsAppAlert(alert, to);
 
-  res.status(201).json({ received: true, alert });
+  res.status(201).json({ received: true, alert, whatsapp });
 });
 
 // Recent alerts — handy for debugging from the frontend or Postman
