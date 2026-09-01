@@ -1,0 +1,18 @@
+name: Send Morning Briefing
+
+on:
+  schedule:
+    # 04:00 UTC = 07:00 Nairobi time (EAT, UTC+3, no DST)
+    - cron: '0 4 * * *'
+  workflow_dispatch: {} # lets you trigger it manually from the Actions tab too
+
+jobs:
+  send-briefing:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger briefing send
+        run: |
+          curl -sf -X POST "https://farmpro-alert-backend-production.up.railway.app/briefing/send" \
+            -H "X-Briefing-Secret: ${{ secrets.BRIEFING_SECRET }}" \
+            -H "Content-Type: application/json" \
+            -d '{}'
