@@ -30,55 +30,52 @@ const ALERT_TYPES = {
   drone_all_clear: 'Drone: All Clear',
 };
 
-// --- Twilio WhatsApp setup ---
+// --- Twilio SMS setup ---
+// Switched from WhatsApp to SMS: WhatsApp only allows business-initiated
+// messages within 24h of the customer's last message (error 63016) unless
+// using a Meta-approved Message Template, which sandbox can't do. SMS has
+// no such restriction, so it's reliable for unprompted alerts/briefings.
 const {
   TWILIO_ACCOUNT_SID,
   TWILIO_AUTH_TOKEN,
-  TWILIO_WHATSAPP_FROM, // e.g. 'whatsapp:+14155238886' (sandbox number)
+  TWILIO_SMS_FROM,        // your Twilio phone number, e.g. '+15017122661'
   SUPABASE_URL,
   SUPABASE_SERVICE_ROLE_KEY,
   FARM_USER_ID,           // Supabase auth user_id whose farm_data to summarize
-  BRIEFING_WHATSAPP_TO,   // default destination for the automated daily briefing
+  BRIEFING_SMS_TO,        // default destination phone number for the automated daily briefing
   BRIEFING_SECRET,        // shared secret so only your scheduler can trigger /briefing/send
 } = process.env;
 
-const twilioEnabled = Boolean(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN && TWILIO_WHATSAPP_FROM);
-const twilioClient = twilioEnabled ? twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN) : null;
+const smsEnabled = Boolean(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN && TWILIO_SMS_FROM);
+const twilioClient = smsEnabled ? twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN) : null;
 
 const briefingEnabled = Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY && FARM_USER_ID);
 
-if (!twilioEnabled) {
-  console.warn('[WhatsApp] Twilio env vars not fully set — WhatsApp dispatch disabled.');
+if (!smsEnabled) {
+  console.warn('[SMS] Twilio env vars not fully set — SMS dispatch disabled.');
 }
 if (!briefingEnabled) {
   console.warn('[Briefing] Supabase env vars not fully set — morning briefing disabled.');
 }
 
-function normalizeWhatsAppNumber(raw) {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('whatsapp:')) return trimmed;
-  return `whatsapp:${trimmed}`;
-}
-
-async function sendWhatsAppMessage(body, toNumber) {
-  if (!twilioEnabled) {
+async function sendSmsMessage(body, toNumber) {
+  if (!smsEnabled) {
     return { sent: false, reason: 'twilio_not_configured' };
   }
-  const to = normalizeWhatsAppNumber(toNumber);
+  const to = toNumber && toNumber.trim();
   if (!to) {
     return { sent: false, reason: 'no_destination_number' };
   }
   try {
-    const msg = await twilioClient.messages.create({ from: TWILIO_WHATSAPP_FROM, to, body });
+    const msg = await twilioClient.messages.create({ from: TWILIO_SMS_FROM, to, body });
     return { sent: true, sid: msg.sid };
   } catch (err) {
-    console.error('[WhatsApp] Send failed:', err.message);
+    console.error('[SMS] Send failed:', err.message);
     return { sent: false, reason: err.message };
   }
 }
 
-async function sendWhatsAppAlert(alert, toNumber) {
+async function sendSmsAlert(alert, toNumber) {
   const label = ALERT_TYPES[alert.type] || alert.type;
   const body =
     `🚨 Farm Tracker Pro Alert\n\n` +
@@ -86,7 +83,7 @@ async function sendWhatsAppAlert(alert, toNumber) {
     (alert.message ? `${alert.message}\n` : '') +
     `Source: ${alert.source}\n` +
     `Time: ${alert.receivedAt}`;
-  return sendWhatsAppMessage(body, toNumber);
+  return sendSmsMessage(body, toNumber);
 }
 
 // --- Morning briefing (mirrors buildWhatsAppBriefing() in the Farm Tracker Pro frontend) ---
@@ -137,18 +134,18 @@ async function buildBriefingMessage() {
   // read a 'settings' collection instead.
   const currencySymbol = 'KSh';
 
-  return `🌾 *FarmMind Daily Briefing*
+  return `🌾 FarmMind Daily Briefing
 📅 ${today}
 
-🐄 *Livestock:* ${totalAnimals.toLocaleString()} animals
+🐄 Livestock: ${totalAnimals.toLocaleString()} animals
 
-💰 *Finances (30 days):*
+💰 Finances (30 days):
 • Income: ${currencySymbol} ${income.toLocaleString()}
 • Expenses: ${currencySymbol} ${expense.toLocaleString()}
 • Net: ${currencySymbol} ${(income - expense).toLocaleString()}
 
-${overdue > 0 ? `⚠️ *Overdue Tasks:* ${overdue}\n` : '✅ No overdue tasks\n'}${lowStock.length > 0 ? `📦 *Low Stock:* ${lowStock.map((i) => i.name).join(', ')}\n` : ''}${expiredMeds.length > 0 ? `💊 *Expired Medicines:* ${expiredMeds.map((m) => m.name).join(', ')}\n` : ''}
-🤖 Open FarmMind AI for full analysis:
+${overdue > 0 ? `⚠️ Overdue Tasks: ${overdue}\n` : '✅ No overdue tasks\n'}${lowStock.length > 0 ? `📦 Low Stock: ${lowStock.map((i) => i.name).join(', ')}\n` : ''}${expiredMeds.length > 0 ? `💊 Expired Medicines: ${expiredMeds.map((m) => m.name).join(', ')}\n` : ''}
+Open FarmMind AI for full analysis:
 yusuf12476.github.io/farm-manager-`;
 }
 
@@ -157,7 +154,7 @@ app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     service: 'farmpro-alert-backend',
-    whatsappConfigured: twilioEnabled,
+    smsConfigured: smsEnabled,
     briefingConfigured: briefingEnabled,
     time: new Date().toISOString(),
   });
@@ -192,9 +189,9 @@ app.post('/alert', async (req, res) => {
 
   console.log('[ALERT RECEIVED]', alert);
 
-  const whatsapp = await sendWhatsAppAlert(alert, to);
+  const sms = await sendSmsAlert(alert, to);
 
-  res.status(201).json({ received: true, alert, whatsapp });
+  res.status(201).json({ received: true, alert, sms });
 });
 
 // Recent alerts — handy for debugging from the frontend or Postman
@@ -213,20 +210,20 @@ app.post('/briefing/send', async (req, res) => {
     return res.status(503).json({ error: 'Briefing not configured on the server' });
   }
 
-  const to = (req.body && req.body.to) || BRIEFING_WHATSAPP_TO;
+  const to = (req.body && req.body.to) || BRIEFING_SMS_TO;
 
   try {
     const message = await buildBriefingMessage();
-    const whatsapp = await sendWhatsAppMessage(message, to);
-    console.log('[BRIEFING SENT]', { to, whatsapp });
-    res.json({ sent: true, message, whatsapp });
+    const sms = await sendSmsMessage(message, to);
+    console.log('[BRIEFING SENT]', { to, sms });
+    res.json({ sent: true, message, sms });
   } catch (err) {
     console.error('[Briefing] Failed to build/send:', err.message);
     res.status(500).json({ error: err.message });
   }
 });
 
-// Preview endpoint — handy for testing the briefing text without sending WhatsApp
+// Preview endpoint — handy for testing the briefing text without sending an SMS
 app.get('/briefing/preview', async (req, res) => {
   if (!briefingEnabled) {
     return res.status(503).json({ error: 'Briefing not configured on the server' });
