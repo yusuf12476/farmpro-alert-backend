@@ -1,6 +1,6 @@
 const express = require('express');
 const cors = require('cors');
-const twilio = require('twilio');
+const AfricasTalkingSDK = require('africastalking');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -30,29 +30,31 @@ const ALERT_TYPES = {
   drone_all_clear: 'Drone: All Clear',
 };
 
-// --- Twilio SMS setup ---
-// Switched from WhatsApp to SMS: WhatsApp only allows business-initiated
-// messages within 24h of the customer's last message (error 63016) unless
-// using a Meta-approved Message Template, which sandbox can't do. SMS has
-// no such restriction, so it's reliable for unprompted alerts/briefings.
+// --- Africa's Talking SMS setup ---
+// Switched from Twilio: Twilio's own guidelines confirm US long-code numbers
+// are NOT supported for SMS to Kenya (domestic or international) — that's a
+// hard platform limitation, not just a reliability risk. Africa's Talking has
+// direct carrier relationships with Safaricom/Airtel/Telkom and is the
+// standard choice for Kenya SMS delivery.
 const {
-  TWILIO_ACCOUNT_SID,
-  TWILIO_AUTH_TOKEN,
-  TWILIO_SMS_FROM,        // your Twilio phone number, e.g. '+15017122661'
+  AT_API_KEY,
+  AT_USERNAME,             // 'sandbox' for testing, your live username once you go live
+  AT_SENDER_ID,            // optional — registered Alpha Sender ID once live; omitted in sandbox
   SUPABASE_URL,
   SUPABASE_SERVICE_ROLE_KEY,
-  FARM_USER_ID,           // Supabase auth user_id whose farm_data to summarize
-  BRIEFING_SMS_TO,        // default destination phone number for the automated daily briefing
-  BRIEFING_SECRET,        // shared secret so only your scheduler can trigger /briefing/send
+  FARM_USER_ID,            // Supabase auth user_id whose farm_data to summarize
+  BRIEFING_SMS_TO,         // default destination phone number for the automated daily briefing
+  BRIEFING_SECRET,         // shared secret so only your scheduler can trigger /briefing/send
 } = process.env;
 
-const smsEnabled = Boolean(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN && TWILIO_SMS_FROM);
-const twilioClient = smsEnabled ? twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN) : null;
+const smsEnabled = Boolean(AT_API_KEY && AT_USERNAME);
+const atClient = smsEnabled ? AfricasTalkingSDK({ apiKey: AT_API_KEY, username: AT_USERNAME }) : null;
+const atSms = smsEnabled ? atClient.SMS : null;
 
 const briefingEnabled = Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY && FARM_USER_ID);
 
 if (!smsEnabled) {
-  console.warn('[SMS] Twilio env vars not fully set — SMS dispatch disabled.');
+  console.warn('[SMS] Africa\'s Talking env vars not fully set — SMS dispatch disabled.');
 }
 if (!briefingEnabled) {
   console.warn('[Briefing] Supabase env vars not fully set — morning briefing disabled.');
@@ -60,15 +62,21 @@ if (!briefingEnabled) {
 
 async function sendSmsMessage(body, toNumber) {
   if (!smsEnabled) {
-    return { sent: false, reason: 'twilio_not_configured' };
+    return { sent: false, reason: 'sms_not_configured' };
   }
   const to = toNumber && toNumber.trim();
   if (!to) {
     return { sent: false, reason: 'no_destination_number' };
   }
   try {
-    const msg = await twilioClient.messages.create({ from: TWILIO_SMS_FROM, to, body });
-    return { sent: true, sid: msg.sid };
+    const options = { to: [to], message: body };
+    if (AT_SENDER_ID) options.from = AT_SENDER_ID;
+    const result = await atSms.send(options);
+    const recipient = result?.SMSMessageData?.Recipients?.[0];
+    if (recipient && recipient.status !== 'Success') {
+      return { sent: false, reason: recipient.status, cost: recipient.cost };
+    }
+    return { sent: true, messageId: recipient?.messageId, cost: recipient?.cost };
   } catch (err) {
     console.error('[SMS] Send failed:', err.message);
     return { sent: false, reason: err.message };
@@ -78,7 +86,7 @@ async function sendSmsMessage(body, toNumber) {
 async function sendSmsAlert(alert, toNumber) {
   const label = ALERT_TYPES[alert.type] || alert.type;
   const body =
-    `🚨 Farm Tracker Pro Alert\n\n` +
+    `Farm Tracker Pro Alert\n\n` +
     `${label}\n` +
     (alert.message ? `${alert.message}\n` : '') +
     `Source: ${alert.source}\n` +

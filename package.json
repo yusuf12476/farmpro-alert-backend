@@ -11,8 +11,8 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "africastalking": "^0.7.9",
     "cors": "^2.8.6",
-    "express": "^5.2.1",
-    "twilio": "^6.1.0"
+    "express": "^5.2.1"
   }
 }
